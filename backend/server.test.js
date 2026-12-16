@@ -1,0 +1,57 @@
+const {test,before,after}=require('node:test')
+const assert=require('node:assert/strict')
+const mongoose=require('mongoose')
+const request=require('supertest')(require('./server'))
+const {Service,tick}=require('./monitor')
+const probe=require('./probe')
+const base='/api/services'
+before(async()=>{
+  await mongoose.connect('mongodb://127.0.0.1:'+(process.env.TEST_PORT||27017)+'/opspulse_test_'+require('crypto').randomUUID())
+  await Service.init()
+})
+after(async()=>{
+  if(mongoose.connection.readyState===1) await mongoose.connection.dropDatabase()
+  await mongoose.disconnect()
+})
+test('validation, origin and local network protection',async()=>{
+  for(const url of ['http://example.com','https://127.0.0.1','https://user:pass@example.com','https://example.com/?token=x'])
+    await request.post(base).send({name:'Bad',url}).expect(400)
+  await request.post(base).set('Origin','https://example.com').send({name:'x',url:'demo'}).expect(403)
+  assert.equal((await probe('https://localhost')).detail,'Blocked non-public address')
+  await request.delete(base+'/invalid').expect(400)
+})
+test('create, duplicate, edit, repeated failure, triage, recovery, delete',async()=>{
+  const data={name:'Test',url:'demo'}
+  const {body:{id}}=await request.post(base).send(data).expect(201)
+  const path=base+'/'+id
+  await request.post(base).send(data).expect(409)
+  await request.put(path).send({...data,name:'Updated'}).expect(204)
+  await request.post(path+'/toggle').expect(204)
+  await tick()
+  const s=await Service.findById(id)
+  assert.equal(s.name,'Updated')
+  assert.equal(s.incidents.length,1)
+  assert.equal(s.incidents[0].state,'Investigating')
+  await request.post(path+'/identify').expect(204)
+  assert.equal((await Service.findById(id)).incidents[0].state,'Identified')
+  await request.post(path+'/toggle').expect(204)
+  const {body:[item]}=await request.get(base).expect(200)
+  assert.equal(item.uptime,60)
+  assert.equal(item.incidents[0].state,'Resolved')
+  assert.ok(item.incidents[0].closed)
+  await request.delete(path).expect(204)
+  await request.post(path+'/check').expect(404)
+  assert.equal(await Service.countDocuments(),0)
+})
+
+test('network failure type survives a database round trip', async t => {
+  t.mock.method(require('node:dns').promises, 'lookup', async () => {
+    throw Object.assign(new Error('private marker'), {code:'EAI_AGAIN'})
+  })
+  const s = new Service({name:'DNS test',url:'https://example.com/'})
+  await require('./monitor').check(s)
+  const saved = await Service.findById(s.id).lean()
+  assert.equal(saved.checks[0].err_type,'dns')
+  assert.equal(saved.incidents[0].reason,'DNS lookup failed')
+  assert.doesNotMatch(JSON.stringify(saved),/private marker/)
+})
